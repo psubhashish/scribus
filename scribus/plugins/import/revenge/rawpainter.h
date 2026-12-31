@@ -17,6 +17,7 @@ for which a new license (GPL+exception) is in place.
 #include "vgradient.h"
 
 #include <QList>
+#include <QMap>
 #include <QMultiMap>
 #include <QTransform>
 #include <QVector>
@@ -165,6 +166,17 @@ private:
 	int m_importerFlags;
 	bool m_doProcessing { true };
 	QString m_fileType;
+
+	struct LinkedFrame
+	{
+		PageItem* item { nullptr };
+		int next { 0 };
+		bool continuesParagraph { false };
+	};
+	QMap<int, LinkedFrame> m_linkedFrames;
+	int m_currFrameId { 0 };
+
+	void linkFrames();
 };
 
 class RawPainterPres : public librevenge::RVNGRawTextGenerator

@@ -444,6 +444,47 @@ void RawPainter::startDocument(const librevenge::RVNGPropertyList &propList)
 
 void RawPainter::endDocument()
 {
+	linkFrames();
+}
+
+void RawPainter::linkFrames()
+{
+	QSet<int> followers;
+	for (const LinkedFrame& frame : std::as_const(m_linkedFrames))
+		followers.insert(frame.next);
+
+	for (auto it = m_linkedFrames.cbegin(); it != m_linkedFrames.cend(); ++it)
+	{
+		if (followers.contains(it.key()))
+			continue;
+		QList<PageItem*> frames { it->item };
+		QList<bool> continued { false };
+		for (int next = it->next; m_linkedFrames.contains(next); next = m_linkedFrames[next].next)
+		{
+			if (frames.contains(m_linkedFrames[next].item))
+				break;
+			frames.append(m_linkedFrames[next].item);
+			continued.append(m_linkedFrames[next].continuesParagraph);
+		}
+
+		for (int i = 1; i < frames.count(); i++)
+		{
+			PageItem* item = frames[i - 1];
+			// the rest of a split paragraph takes the style of its first part
+			int joinPos = item->itemText.length() - 1;
+			bool join = continued[i] && joinPos > 0 && item->itemText.text(joinPos) == SpecialChars::PARSEP;
+			ParagraphStyle style;
+			if (join)
+			{
+				style = item->itemText.paragraphStyle(joinPos);
+				item->itemText.removeChars(joinPos, 1);
+			}
+			item->link(frames[i], false);
+			if (join)
+				item->itemText.applyStyle(joinPos, style);
+		}
+	}
+	m_linkedFrames.clear();
 }
 
 void RawPainter::setDocumentMetaData(const librevenge::RVNGPropertyList &propList)
@@ -1402,8 +1443,19 @@ void RawPainter::startTextObject(const librevenge::RVNGPropertyList &propList)
 			else if (align == "bottom")
 				ite->setVerticalAlignment(2);
 		}
-		ite->setFirstLineOffset(FLOPLineSpacing);
+		// PageMaker sets the first baseline about two thirds of a line down
+		ite->setFirstLineOffset(m_fileType == "pmd" ? FLOPFontAscent : FLOPLineSpacing);
 		m_currTextItem = ite;
+		if (propList["pagemaker:frame-id"])
+		{
+			LinkedFrame frame;
+			frame.item = ite;
+			if (propList["pagemaker:next-frame-id"])
+				frame.next = propList["pagemaker:next-frame-id"]->getInt();
+			frame.continuesParagraph = propList["pagemaker:continues-paragraph"] != nullptr;
+			m_currFrameId = propList["pagemaker:frame-id"]->getInt();
+			m_linkedFrames.insert(m_currFrameId, frame);
+		}
 		QString pStyle = CommonStrings::DefaultParagraphStyle;
 		ParagraphStyle newStyle;
 		newStyle.setParent(pStyle);
@@ -1423,9 +1475,11 @@ void RawPainter::endTextObject()
 {
 	if (!m_doProcessing)
 		return;
-	if (m_currTextItem)
+	// Spaces at the end of a frame belong to the text in the next one
+	if (m_currTextItem && !(m_currFrameId && m_linkedFrames[m_currFrameId].next))
 		m_currTextItem->itemText.trim();
 	m_currTextItem = nullptr;
+	m_currFrameId = 0;
 	m_lineSpSet = false;
 	m_lineSpIsPT = false;
 }
@@ -1618,7 +1672,13 @@ void RawPainter::closeParagraph()
 	if (m_currTextItem == nullptr)
 		return;
 	int posT = m_currTextItem->itemText.length();
-	if (posT > 0)
+	if (m_fileType == "pmd")
+	{
+		m_currTextItem->itemText.insertChars(posT, SpecialChars::PARSEP);
+		m_currTextItem->itemText.applyStyle(posT, m_textStyle);
+		m_currTextItem->itemText.applyCharStyle(posT, 1, m_textCharStyle);
+	}
+	else if (posT > 0)
 	{
 		if (m_currTextItem->itemText.text(posT - 1) != SpecialChars::PARSEP)
 		{
@@ -1794,9 +1854,13 @@ void RawPainter::insertText(const librevenge::RVNGString &text)
 			actText.replace(QChar(12), SpecialChars::FRAMEBREAK);
 			actText.replace(QChar(30), SpecialChars::NBHYPHEN);
 			actText.replace(QChar(160), SpecialChars::NBSPACE);
-			QTextDocument texDoc;
-			texDoc.setHtml(actText);
-			actText = texDoc.toPlainText();
+			// PageMaker text is plain, and HTML would eat its spaces and "<"
+			if (m_fileType != "pmd")
+			{
+				QTextDocument texDoc;
+				texDoc.setHtml(actText);
+				actText = texDoc.toPlainText();
+			}
 			m_currTextItem->itemText.insertChars(posC, actText);
 			m_currTextItem->itemText.applyStyle(posC, m_textStyle);
 			m_currTextItem->itemText.applyCharStyle(posC, actText.length(), m_textCharStyle);
