@@ -26,6 +26,7 @@ for which a new license (GPL+exception) is in place.
 #include "scconfig.h"
 #include "scpattern.h"
 #include "scribus.h"
+#include "scribuscore.h"
 #include "scribusdoc.h"
 #include "scribusview.h"
 #include "selection.h"
@@ -1414,6 +1415,7 @@ void RawPainter::startTextObject(const librevenge::RVNGPropertyList &propList)
 		}
 		if (w == 0)
 			ite->setWidth(minTxtW);
+		ite->SetRectFrame();
 	}
 }
 
@@ -1552,6 +1554,30 @@ void RawPainter::openParagraph(const librevenge::RVNGPropertyList &propList)
 		m_textStyle.setRightMargin(valueAsPoint(propList["fo:margin-right"]));
 	if (propList["fo:text-indent"])
 		m_textStyle.setFirstIndent(valueAsPoint(propList["fo:text-indent"]));
+	if (const librevenge::RVNGPropertyListVector* tabStops = propList.child("style:tab-stops"))
+	{
+		QList<ParagraphStyle::TabRecord> tabs;
+		for (unsigned long i = 0; i < tabStops->count(); i++)
+		{
+			const librevenge::RVNGPropertyList& tabStop = (*tabStops)[i];
+			if (!tabStop["style:position"])
+				continue;
+			ParagraphStyle::TabRecord tab;
+			tab.tabPosition = valueAsPoint(tabStop["style:position"]);
+			// layout works in whole points, so a stop on the frame's edge can end up outside it
+			if (m_currTextItem)
+				tab.tabPosition = qMin(tab.tabPosition, m_currTextItem->width() - 1.0);
+			QString type(tabStop["style:type"] ? tabStop["style:type"]->getStr().cstr() : "left");
+			if (type == "right")
+				tab.tabType = 1;
+			else if (type == "char")
+				tab.tabType = 2;
+			else if (type == "center")
+				tab.tabType = 4;
+			tabs.append(tab);
+		}
+		m_textStyle.setTabValues(tabs);
+	}
 	if (propList["style:drop-cap"])
 	{
 		m_textStyle.setDropCapLines(propList["style:drop-cap"]->getInt());
@@ -1619,6 +1645,8 @@ void RawPainter::openSpan(const librevenge::RVNGPropertyList &propList)
 		m_textCharStyle.setFontSize(valueAsPoint(propList["fo:font-size"]) * 10.0);
 		m_maxFontSize = qMax(m_maxFontSize, valueAsPoint(propList["fo:font-size"]));
 	}
+	if (propList["fo:letter-spacing"] && propList["fo:font-size"] && m_textCharStyle.fontSize() > 0)
+		m_textCharStyle.setTracking(valueAsPoint(propList["fo:letter-spacing"]) / m_textCharStyle.fontSize() * 10000.0);
 	if (propList["style:text-scale"] && propList["style:text-scale"]->getUnit() == librevenge::RVNG_PERCENT)
 		m_textCharStyle.setScaleH(propList["style:text-scale"]->getDouble() * 1000);
 	// NOTE: fo:font-name was only ever emitted by libfreehand, by a mistake
@@ -1651,7 +1679,12 @@ void RawPainter::openSpan(const librevenge::RVNGPropertyList &propList)
 			else if (pos[0] == "sub")
 				styleEffects |= ScStyle_Subscript;
 			else
-				m_textCharStyle.setBaselineOffset(m_textCharStyle.fontSize() * fromPercentage(pos[0]) * 10);
+			{
+				// The offset is relative to the reduced size
+				double size = pos.size() > 1 ? fromPercentage(pos[1]) : 1.0;
+				if (size > 0)
+					m_textCharStyle.setBaselineOffset(fromPercentage(pos[0]) / size * 1000);
+			}
 		}
 		if (pos.size() > 1)
 			// TODO: Scribus makes font size for sub-/superscript smaller, so this doesn't match well.
@@ -3430,7 +3463,11 @@ QString RawPainter::constructFontName(const QString& fontBaseName, const QString
 			QString family = fontBaseName;
 			if (!fontStyle.isEmpty())
 				family += " " + fontStyle;
-			if (!PrefsManager::instance().appPrefs.fontPrefs.GFontSub.contains(family))
+			if (PrefsManager::instance().appPrefs.fontPrefs.GFontSub.contains(family))
+				fontName = PrefsManager::instance().appPrefs.fontPrefs.GFontSub[family];
+			else if (!ScCore->usingGUI())
+				fontName = PrefsManager::instance().appPrefs.itemToolPrefs.textFont;
+			else
 			{
 				QApplication::changeOverrideCursor(QCursor(Qt::ArrowCursor));
 				MissingFont *dia = new MissingFont(nullptr, family, m_doc);
@@ -3440,8 +3477,6 @@ QString RawPainter::constructFontName(const QString& fontBaseName, const QString
 				QApplication::changeOverrideCursor(QCursor(Qt::WaitCursor));
 				PrefsManager::instance().appPrefs.fontPrefs.GFontSub[family] = fontName;
 			}
-			else
-				fontName = PrefsManager::instance().appPrefs.fontPrefs.GFontSub[family];
 		}
 	}
 	return fontName;
