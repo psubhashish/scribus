@@ -175,8 +175,13 @@ private:
 	};
 	QMap<int, LinkedFrame> m_linkedFrames;
 	int m_currFrameId { 0 };
+	bool m_fontReplaced { false };
 
+	QString keepWords(const QString& text) const;
 	void linkFrames();
+	void fitText(PageItem* item, int scale) const;
+	void addTabStop(PageItem* item) const;
+	int fittingScale(const QList<PageItem*>& frames) const;
 };
 
 class RawPainterPres : public librevenge::RVNGRawTextGenerator

@@ -4,6 +4,10 @@ to the COPYING file provided with the program. Following this notice may exist
 a copyright and/or license notice that predates the release of Scribus 1.3.2
 for which a new license (GPL+exception) is in place.
 */
+#include <algorithm>
+
+#include <unicode/brkiter.h>
+
 #include <QApplication>
 #include <QByteArray>
 #include <QCursor>
@@ -447,6 +451,55 @@ void RawPainter::endDocument()
 	linkFrames();
 }
 
+void RawPainter::fitText(PageItem* item, int scale) const
+{
+	CharStyle style;
+	style.setScaleH(scale);
+	item->itemText.applyCharStyle(0, item->itemText.length(), style);
+	for (PageItem* frame = item; frame; frame = frame->nextInChain())
+	{
+		frame->invalid = true;
+		frame->layout();
+	}
+}
+
+// A replacement font can be wider than the original. Before the frames are linked
+// each one holds the text it had in PageMaker, which shows how much narrower to set it.
+int RawPainter::fittingScale(const QList<PageItem*>& frames) const
+{
+	const int samples = 12;
+	QList<int> scales;
+	for (int i = 0; i < frames.count(); i += qMax(1, int(frames.count()) / samples))
+	{
+		int scale = 1000;
+		fitText(frames[i], scale);
+		while (scale > 900 && frames[i]->frameOverflows())
+		{
+			scale -= 10;
+			fitText(frames[i], scale);
+		}
+		scales.append(scale);
+	}
+	std::sort(scales.begin(), scales.end());
+	return scales[scales.count() / 2];
+}
+
+// A wider word can run past a tab stop, which leaves one stop too few
+void RawPainter::addTabStop(PageItem* item) const
+{
+	ParagraphStyle style = item->itemText.paragraphStyle(0);
+	QList<ParagraphStyle::TabRecord> tabs = style.tabValues();
+	fitText(item, 1000);
+	if (tabs.count() < 2)
+		return;
+	ParagraphStyle::TabRecord tab;
+	tab.tabPosition = tabs[tabs.count() - 2].tabPosition + 36.0;
+	tabs.insert(tabs.count() - 1, tab);
+	style.setTabValues(tabs);
+	item->itemText.applyStyle(0, style);
+	fitText(item, 1000);
+}
+
 void RawPainter::linkFrames()
 {
 	QSet<int> followers;
@@ -467,6 +520,8 @@ void RawPainter::linkFrames()
 			continued.append(m_linkedFrames[next].continuesParagraph);
 		}
 
+		int scale = m_fontReplaced ? fittingScale(frames) : 1000;
+
 		for (int i = 1; i < frames.count(); i++)
 		{
 			PageItem* item = frames[i - 1];
@@ -483,6 +538,17 @@ void RawPainter::linkFrames()
 			if (join)
 				item->itemText.applyStyle(joinPos, style);
 		}
+
+		if (!m_fontReplaced)
+			continue;
+		fitText(frames.first(), scale);
+		while (scale > 900 && frames.last()->frameOverflows())
+		{
+			scale -= 5;
+			fitText(frames.first(), scale);
+		}
+		if (frames.count() == 1 && frames.first()->frameOverflows())
+			addTabStop(frames.first());
 	}
 	m_linkedFrames.clear();
 }
@@ -1632,6 +1698,11 @@ void RawPainter::openParagraph(const librevenge::RVNGPropertyList &propList)
 		}
 		m_textStyle.setTabValues(tabs);
 	}
+	if (propList["pagemaker:min-word-spacing"])
+		m_textStyle.setMinWordTracking(qBound(0.25, propList["pagemaker:min-word-spacing"]->getDouble(), 1.0));
+	// PageMaker counts letter spacing in parts of a space, which is about 0.6 of a letter
+	if (propList["pagemaker:min-letter-spacing"])
+		m_textStyle.setMinGlyphExtension(qBound(0.9, 1.0 + propList["pagemaker:min-letter-spacing"]->getDouble() * 0.6, 1.0));
 	if (propList["style:drop-cap"])
 	{
 		m_textStyle.setDropCapLines(propList["style:drop-cap"]->getInt());
@@ -1828,6 +1899,26 @@ void RawPainter::insertSpace()
 	m_currTextItem->itemText.applyStyle(posT, m_textStyle);
 }
 
+// PageMaker breaks lines only at spaces and hyphens. In old fonts any other
+// character can be a letter, so a word must not be split at a bar or an accent.
+QString RawPainter::keepWords(const QString& text) const
+{
+	icu::BreakIterator* lineIt = StoryText::getLineIterator();
+	if (!lineIt)
+		return text;
+	icu::UnicodeString unicodeStr(true, (const UChar*) text.utf16(), text.length());
+	lineIt->setText(unicodeStr);
+	QString result = text;
+	for (int32_t pos = lineIt->last(); pos != icu::BreakIterator::DONE; pos = lineIt->previous())
+	{
+		if (pos == 0 || pos == text.length())
+			continue;
+		if (!text[pos - 1].isSpace() && text[pos - 1] != '-')
+			result.insert(pos, SpecialChars::ZWNBSPACE);
+	}
+	return result;
+}
+
 void RawPainter::insertText(const librevenge::RVNGString &text)
 {
 	if (!m_doProcessing)
@@ -1855,7 +1946,9 @@ void RawPainter::insertText(const librevenge::RVNGString &text)
 			actText.replace(QChar(30), SpecialChars::NBHYPHEN);
 			actText.replace(QChar(160), SpecialChars::NBSPACE);
 			// PageMaker text is plain, and HTML would eat its spaces and "<"
-			if (m_fileType != "pmd")
+			if (m_fileType == "pmd")
+				actText = keepWords(actText);
+			else
 			{
 				QTextDocument texDoc;
 				texDoc.setHtml(actText);
@@ -3520,6 +3613,7 @@ QString RawPainter::constructFontName(const QString& fontBaseName, const QString
 	}
 	if (!found)
 	{
+		m_fontReplaced = true;
 		if (m_importerFlags & LoadSavePlugin::lfCreateThumbnail)
 			fontName = PrefsManager::instance().appPrefs.itemToolPrefs.textFont;
 		else
